@@ -1,0 +1,39 @@
+[package]
+name = "emailzeno"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Official Rust client for the EmailZeno bulk SMTP email verification API"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/emailzeno/emailzeno-sdks"
+homepage = "https://emailzeno.com"
+documentation = "https://emailzeno.com/docs"
+keywords = ["email", "verification", "smtp", "validation", "emailzeno"]
+categories = ["api-bindings", "asynchronous"]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["time"] }
+
+[features]
+default = []
+# Adds a synchronous `blocking` module for callers that don't run a tokio
+# executor. Internally spins up a small multi-thread runtime and blocks on
+# the async client -- the HTTP/retry/error-mapping logic is not duplicated.
+blocking = ["tokio/rt-multi-thread"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+wiremock = "0.6"
+serde_json = "1"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[package.metadata.docs.rs]
+all-features = true
