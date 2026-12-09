@@ -21,7 +21,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # or, without async: mailsfit = { version = "0.1", features = ["blocking"] }
 ```
 
-Minimum Rust version: 1.85.
+Minimum Rust version: 1.89.
 
 ## Quickstart
 

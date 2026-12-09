@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         # current stable, the previous stable, and the declared MSRV
-        rust: [stable, "stable minus 1 release", "1.85"]
+        rust: [stable, "stable minus 1 release", "1.89"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

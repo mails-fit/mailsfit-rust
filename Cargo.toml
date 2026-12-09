@@ -2,7 +2,7 @@
 name = "mailsfit"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Official Rust client for the mails.fit email verification API"
 license = "MIT"
 authors = ["mails.fit"]
