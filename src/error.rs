@@ -1,205 +1,123 @@
-//! Error taxonomy for the EmailZeno SDK.
-//!
-//! Every API error maps to an [`Error`] variant. See `sdks/CONTRACT.md` §4
-//! for the canonical status-code mapping this module implements.
+use std::fmt;
+use std::time::Duration;
 
-use std::collections::HashMap;
+/// Result alias used across the crate.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-use serde_json::Value;
+/// Details of a non-2xx answer from the API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ApiError {
+    /// HTTP status code.
+    pub status: u16,
+    /// Machine-readable code, e.g. `insufficient_credits`. `None` for
+    /// endpoints that answer `{"error": "message"}`.
+    pub code: Option<String>,
+    /// Human-readable explanation.
+    pub message: String,
+    /// The `X-Request-Id` response header, when present.
+    pub request_id: Option<String>,
+    /// The wait the server asked for on 429/503 (`Retry-After`).
+    pub retry_after: Option<Duration>,
+}
 
-/// All errors returned by this crate.
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.status)?;
+        if let Some(code) = &self.code {
+            write!(f, " {code}")?;
+        }
+        write!(f, ": {}", self.message)?;
+        if let Some(id) = &self.request_id {
+            write!(f, " (request id {id})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Everything that can go wrong in a call.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    /// HTTP 401 — invalid or missing API key.
-    #[error("authentication failed: {message}")]
-    Authentication {
-        message: String,
-        body: Option<Value>,
-    },
-
-    /// HTTP 402 — account lacks credits for the request.
-    #[error("insufficient credits: {message}")]
-    InsufficientCredits {
-        message: String,
-        required: Option<f64>,
-        balance: Option<f64>,
-        body: Option<Value>,
-    },
-
-    /// HTTP 403 — the API key lacks a required permission.
-    #[error("permission denied: {message}")]
-    Permission {
-        message: String,
-        code: Option<String>,
-        body: Option<Value>,
-    },
-
-    /// HTTP 422 — request failed server-side validation.
-    #[error("validation failed: {message}")]
-    Validation {
-        message: String,
-        errors: HashMap<String, Vec<String>>,
-        body: Option<Value>,
-    },
-
-    /// HTTP 429 — rate limit exceeded.
-    #[error("rate limited: {message}")]
-    RateLimit {
-        message: String,
-        retry_after: Option<f64>,
-        body: Option<Value>,
-    },
-
-    /// HTTP 503/504 — engine/SMTP unavailable, or upstream timeout.
-    #[error("service unavailable: {message}")]
-    ServiceUnavailable {
-        message: String,
-        status: u16,
-        body: Option<Value>,
-    },
-
-    /// The client-configured request timeout elapsed.
-    #[error("request timed out: {message}")]
-    Timeout { message: String },
-
-    /// Transport/connection failure (DNS, TCP refused, TLS, etc).
-    #[error("connection failed: {message}")]
-    Connection { message: String },
-
-    /// Any other 4xx/5xx API response not covered above.
-    #[error("EmailZeno API error ({status}): {message}")]
-    Api {
-        status: u16,
-        code: Option<String>,
-        message: String,
-        body: Option<Value>,
-    },
-
-    /// A request could not be built (invalid input, e.g. empty email list).
-    #[error("invalid request: {0}")]
-    InvalidRequest(String),
-
-    /// A job reached a terminal failure state while polled by `wait_for_job`.
-    #[error("job {job_id} ended with status {status:?}")]
-    JobFailed { job_id: String, status: String },
-
-    /// `wait_for_job` exceeded its timeout before reaching a terminal state.
-    #[error(
-        "timed out after {timeout_secs}s waiting for job {job_id} (last status: {last_status:?})"
-    )]
+    /// 401: missing or unknown API key.
+    #[error("mails.fit authentication failed: {0}")]
+    Authentication(ApiError),
+    /// 402: not enough credits.
+    #[error("mails.fit insufficient credits: {0}")]
+    InsufficientCredits(ApiError),
+    /// 403: missing scope or unconfirmed email address.
+    #[error("mails.fit permission denied: {0}")]
+    Permission(ApiError),
+    /// 404: no such resource.
+    #[error("mails.fit not found: {0}")]
+    NotFound(ApiError),
+    /// 400 or 422: the request was refused as invalid.
+    #[error("mails.fit validation failed: {0}")]
+    Validation(ApiError),
+    /// 429: rate limited; see [`ApiError::retry_after`].
+    #[error("mails.fit rate limited: {0}")]
+    RateLimit(ApiError),
+    /// Any other non-2xx status.
+    #[error("mails.fit API error: {0}")]
+    Api(ApiError),
+    /// A request attempt exceeded the client timeout.
+    #[error("mails.fit request timed out")]
+    Timeout,
+    /// A wait helper ran out of time before the resource was final.
+    #[error("mails.fit: timed out waiting for {id} to finish")]
     WaitTimeout {
-        job_id: String,
-        timeout_secs: f64,
-        last_status: Option<String>,
+        /// Id of the verification, list or task still running.
+        id: String,
     },
+    /// A parameter was refused before any request was sent.
+    #[error("mails.fit invalid argument: {0}")]
+    InvalidArgument(String),
+    /// Network or protocol failure.
+    #[error("mails.fit HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+    /// The response body was not the expected JSON.
+    #[error("mails.fit response could not be decoded: {0}")]
+    Decode(#[from] serde_json::Error),
 }
 
 impl Error {
-    /// HTTP status code carried by this error, if any.
-    pub fn status(&self) -> Option<u16> {
+    pub(crate) fn from_api(e: ApiError) -> Self {
+        match e.status {
+            401 => Self::Authentication(e),
+            402 => Self::InsufficientCredits(e),
+            403 => Self::Permission(e),
+            404 => Self::NotFound(e),
+            400 | 422 => Self::Validation(e),
+            429 => Self::RateLimit(e),
+            _ => Self::Api(e),
+        }
+    }
+
+    /// The API error details, for any status-based variant.
+    pub fn api_error(&self) -> Option<&ApiError> {
         match self {
-            Error::Authentication { .. } => Some(401),
-            Error::InsufficientCredits { .. } => Some(402),
-            Error::Permission { .. } => Some(403),
-            Error::Validation { .. } => Some(422),
-            Error::RateLimit { .. } => Some(429),
-            Error::ServiceUnavailable { status, .. } => Some(*status),
-            Error::Api { status, .. } => Some(*status),
+            Self::Authentication(e)
+            | Self::InsufficientCredits(e)
+            | Self::Permission(e)
+            | Self::NotFound(e)
+            | Self::Validation(e)
+            | Self::RateLimit(e)
+            | Self::Api(e) => Some(e),
             _ => None,
         }
     }
-}
 
-pub(crate) fn safe_json(body: &str) -> Option<Value> {
-    if body.is_empty() {
-        None
-    } else {
-        serde_json::from_str(body).ok()
+    /// The HTTP status, for any status-based variant.
+    pub fn status(&self) -> Option<u16> {
+        self.api_error().map(|e| e.status)
+    }
+
+    /// The wait the server asked for, when it sent one.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.api_error().and_then(|e| e.retry_after)
     }
 }
 
-/// Builds the correct [`Error`] variant from a non-2xx HTTP response body.
-pub(crate) fn from_response(status: u16, retry_after: Option<f64>, body_text: &str) -> Error {
-    let body = safe_json(body_text);
-    let message = body
-        .as_ref()
-        .and_then(|b| b.get("message").or_else(|| b.get("error")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("EmailZeno API error")
-        .to_string();
-    let code = body
-        .as_ref()
-        .and_then(|b| b.get("code"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    match status {
-        401 => Error::Authentication { message, body },
-        402 => {
-            let required = body
-                .as_ref()
-                .and_then(|b| b.get("required"))
-                .and_then(Value::as_f64);
-            let balance = body
-                .as_ref()
-                .and_then(|b| b.get("balance"))
-                .and_then(Value::as_f64);
-            Error::InsufficientCredits {
-                message,
-                required,
-                balance,
-                body,
-            }
-        }
-        403 => Error::Permission {
-            message,
-            code,
-            body,
-        },
-        422 => {
-            let errors = body
-                .as_ref()
-                .and_then(|b| b.get("errors"))
-                .and_then(|v| v.as_object())
-                .map(|obj| {
-                    obj.iter()
-                        .map(|(k, v)| {
-                            let list = v
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|item| item.as_str().map(str::to_string))
-                                        .collect::<Vec<_>>()
-                                })
-                                .unwrap_or_default();
-                            (k.clone(), list)
-                        })
-                        .collect::<HashMap<_, _>>()
-                })
-                .unwrap_or_default();
-            Error::Validation {
-                message,
-                errors,
-                body,
-            }
-        }
-        429 => Error::RateLimit {
-            message,
-            retry_after,
-            body,
-        },
-        503 | 504 => Error::ServiceUnavailable {
-            message,
-            status,
-            body,
-        },
-        _ => Error::Api {
-            status,
-            code,
-            message,
-            body,
-        },
-    }
+pub(crate) fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidArgument(msg.into())
 }
-
-pub type Result<T> = std::result::Result<T, Error>;

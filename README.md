@@ -1,163 +1,140 @@
-# EmailZeno Rust SDK
+# mailsfit
 
-Official Rust client for the [EmailZeno](https://emailzeno.com) real-time SMTP email verification API.
-Every probe uses `EHLO → MAIL FROM → RCPT TO → QUIT` — no `DATA` is ever sent, so your sender reputation stays clean.
+[![crates.io](https://img.shields.io/crates/v/mailsfit.svg)](https://crates.io/crates/mailsfit)
+[![docs.rs](https://docs.rs/mailsfit/badge.svg)](https://docs.rs/mailsfit)
+
+Official Rust client for the [mails.fit](https://mails.fit) API: verify single addresses, batches and whole lists, watch blocklists, run inbox placement tests, enrich domains, find addresses and check webhook signatures.
+
+- Async (Tokio + reqwest with rustls); optional `blocking` feature
+- Automatic retries on 429/503 (honouring `Retry-After`) and on network errors for GETs
+- Automatic `Idempotency-Key` on verify, batch and list creation, reused across retries
+- Typed errors (`thiserror`) and typed models that tolerate new fields
+
+Full API guides: https://mails.fit/docs
 
 ## Install
 
-```
-cargo add emailzeno
+```toml
+[dependencies]
+mailsfit = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# or, without async: mailsfit = { version = "0.1", features = ["blocking"] }
 ```
 
-Async by default (`tokio` + `reqwest`). For a synchronous API (no executor required from the caller), enable the `blocking` feature:
-
-```
-cargo add emailzeno --features blocking
-```
+Minimum Rust version: 1.85.
 
 ## Quickstart
 
-```rust
-use emailzeno::Client;
+```rust,no_run
+use mailsfit::{Client, CreateListParams};
 
 #[tokio::main]
-async fn main() -> emailzeno::Result<()> {
-    let client = Client::new("ec_live_...")?;
+async fn main() -> mailsfit::Result<()> {
+    let client = Client::from_env()?; // reads MAILSFIT_API_KEY
 
-    let result = client.verify("someone@example.com", false).await?;
-    println!("{:?} (deliverable: {})", result.status, result.is_deliverable());
+    // Verify one address. Pending results are polled until final.
+    let v = client.verify("jane@example.com", &Default::default()).await?;
+    println!("{:?} {:?} {:?}", v.status, v.reason, v.score);
 
-    Ok(())
-}
-```
-
-`VerifyResult` exposes both EmailZeno fields (`status`, `quality_score`, `signals`, …) and Emailable-compatible
-aliases (`state`, `reason`, `score`, …). Use `result.is_deliverable()` / `is_risky()` / `is_valid()` for quick booleans.
-
-### Blocking client
-
-```rust
-use emailzeno::blocking::BlockingClient;
-
-fn main() -> emailzeno::Result<()> {
-    let client = BlockingClient::new("ec_live_...")?;
-    let result = client.verify("someone@example.com", false)?;
-    println!("{:?}", result.status);
-    Ok(())
-}
-```
-
-## Bulk verification
-
-Bulk is asynchronous: submit returns a **job handle** (not results). Poll for results.
-
-```rust
-use std::time::Duration;
-use emailzeno::{Client, WaitForJobOptions};
-
-async fn run(client: &Client) -> emailzeno::Result<()> {
-    let emails = vec!["a@example.com".to_string(), "b@example.com".to_string()];
-    let job = client.verify_bulk(&emails, false).await?;
-
-    // Or, as an SDK-side convenience, split a CSV/newline-separated string first:
-    // let job = client.verify_bulk_csv("a@example.com, b@example.com", false).await?;
-
-    let job_id = job.id.as_deref().expect("live-mode submit returns a job id");
-    let status = client
-        .wait_for_job(
-            job_id,
-            WaitForJobOptions {
-                poll_interval: Duration::from_secs(2),
-                timeout: Duration::from_secs(300),
-            },
-        )
+    // Verify a list and stream the results CSV.
+    let list = client
+        .lists()
+        .create(&CreateListParams {
+            emails: vec!["a@example.com".into(), "b@example.com".into()],
+            name: Some("Q4 leads".into()),
+            ..Default::default()
+        })
         .await?;
-
-    let page = client.get_job_results(job_id, Some(1), Some(50)).await?;
-    for row in page.data {
-        println!("{:?} -> {:?}", row.email, row.status);
+    let list = client.lists().wait_until_done(&list.id, &Default::default()).await?;
+    let mut csv = client.lists().download_stream(&list.id, Some("deliverable")).await?;
+    while let Some(chunk) = csv.next_chunk().await? {
+        print!("{}", String::from_utf8_lossy(&chunk));
     }
-    println!("job finished with status {:?}", status.status);
     Ok(())
 }
 ```
 
-> **Test mode (`ec_test_` keys):** `verify_bulk` returns HTTP 200 with results inlined on `job.results`
-> instead of a job handle — check `job.is_test_mode()` before assuming `job.id` is present (CONTRACT §11).
+Upload a CSV or XLSX file with `client.lists().upload(&UploadListParams { file, file_name: "leads.csv".into(), ..Default::default() })`. The file is held in memory so a retry can resend it (the API caps files at 50 MB).
+
+## Webhooks
+
+Deliveries carry `X-Mailsfit-Timestamp` and `X-Mailsfit-Signature: sha256=<hex HMAC-SHA256 of "{timestamp}.{raw body}">`, keyed with your signing secret (`whsec_...`, Dashboard → API keys). Verify the **raw** body before parsing:
+
+```rust
+use mailsfit::{verify_webhook_signature, WEBHOOK_TOLERANCE};
+
+fn handle(raw_body: &[u8], signature: &str, timestamp: &str, secret: &str) -> bool {
+    // signature / timestamp: the X-Mailsfit-Signature / X-Mailsfit-Timestamp header values
+    verify_webhook_signature(raw_body, signature, secret, timestamp, WEBHOOK_TOLERANCE).is_ok()
+}
+```
+
+Stale timestamps (default tolerance 5 minutes) and mismatched signatures are rejected with `WebhookError`; the comparison is constant-time. Subscribe REST hooks with `client.hooks().subscribe(url, HookEvent::ListCompleted)`.
 
 ## Error handling
 
-```rust
-use emailzeno::Error;
+| Variant | Status |
+|---|---|
+| `Error::Authentication` | 401 |
+| `Error::InsufficientCredits` | 402 |
+| `Error::Permission` | 403 |
+| `Error::NotFound` | 404 |
+| `Error::Validation` | 400, 422 |
+| `Error::RateLimit` | 429 (`retry_after()`) |
+| `Error::Api` | any other status |
 
-# async fn run(client: &emailzeno::Client) {
-match client.verify("someone@example.com", false).await {
-    Ok(result) => println!("{:?}", result.status),
-    Err(Error::Authentication { .. }) => eprintln!("invalid API key"),
-    Err(Error::InsufficientCredits { required, balance, .. }) => {
-        eprintln!("need {required:?} credits, have {balance:?}")
-    }
-    Err(Error::Permission { code, .. }) => eprintln!("missing permission: {code:?}"),
-    Err(Error::Validation { errors, .. }) => eprintln!("validation failed: {errors:?}"),
-    Err(Error::RateLimit { retry_after, .. }) => eprintln!("rate limited, retry after {retry_after:?}s"),
-    Err(Error::ServiceUnavailable { .. }) => eprintln!("engine unavailable, try again later"),
-    Err(err) => eprintln!("request failed: {err}"),
+Each carries an `ApiError` with `status`, `code`, `message`, `request_id` and `retry_after`. `Error::Timeout` marks an attempt over the client timeout, `Error::WaitTimeout` a wait helper that ran out of time, `Error::InvalidArgument` a parameter refused before any request, `Error::Http` / `Error::Decode` transport and decoding failures.
+
+```rust,no_run
+# async fn run(client: mailsfit::Client) {
+match client.verify("jane@example.com", &Default::default()).await {
+    Ok(v) => println!("{:?}", v.status),
+    Err(mailsfit::Error::InsufficientCredits(_)) => eprintln!("top up at https://mails.fit"),
+    Err(e) => eprintln!("mails.fit error (status {:?}): {e}", e.status()),
 }
 # }
 ```
 
-`Error` variants: `Authentication` (401), `InsufficientCredits` (402), `Permission` (403), `Validation` (422),
-`RateLimit` (429, exposes `retry_after`), `ServiceUnavailable` (503/504), `Timeout`, `Connection`, `Api` (other
-4xx/5xx). All implement `std::error::Error` via `thiserror`.
+## Configuration
 
-> **Retry note:** the SDK auto-retries only idempotent GETs (429/5xx with backoff, honoring `Retry-After`).
-> `verify` / `verify_bulk` / `autoresponders().push_job` are never auto-retried (they charge credits or write
-> to third parties) — handle their failures yourself.
+```rust,no_run
+# fn run() -> mailsfit::Result<()> {
+use std::time::Duration;
 
-## Autoresponders (permission-gated)
-
-```rust
-use emailzeno::PushJobRequest;
-
-async fn push(client: &emailzeno::Client, job_id: &str) -> emailzeno::Result<()> {
-    let connections = client.autoresponders().list_connections().await?;
-    let connection_id = &connections.data[0].fields["id"].to_string();
-
-    let lists = client.autoresponders().list_lists(connection_id).await?;
-    let list_id = &lists.data[0].fields["id"].to_string();
-
-    client
-        .autoresponders()
-        .push_job(
-            job_id,
-            PushJobRequest {
-                connection_id,
-                list_id,
-                filters: None,
-                tags: None,
-            },
-        )
-        .await?;
-    Ok(())
-}
+let client = mailsfit::Client::builder()
+    .api_key("mf_live_...")             // default: $MAILSFIT_API_KEY
+    .base_url("https://api.mails.fit")  // https only
+    .timeout(Duration::from_secs(30))   // per attempt
+    .max_retries(2)
+    .build()?;
+# Ok(()) }
 ```
 
-## Migrating from Emailable
+`allow_insecure_http(true)` permits an `http://` base URL for local mock servers. The key is only sent in the `Authorization` header (marked sensitive), and `Debug` output never shows it.
 
-Change the base URL to `https://app.emailzeno.com/api` and use an `ec_live_` key. The response includes
-Emailable-style `state` / `reason` / `score` fields, so most code needs no other change.
+## Blocking
 
-## Get an API key
+```rust,ignore
+let client = mailsfit::blocking::Client::from_env()?;
+let v = client.verify("jane@example.com", &Default::default())?;
+```
 
-Sign up at [emailzeno.com](https://emailzeno.com) → **API & Usage**. Keys are prefixed `ec_live_`
-(production) or `ec_test_` (test mode — synthetic results, no credits used).
+The blocking client runs its own Tokio runtime; do not call it from inside an async context.
 
-## Links
+## Coverage
 
-- API docs: https://emailzeno.com/docs
-- All SDKs: https://emailzeno.com/docs/sdks
-- OpenAPI spec: https://emailzeno.com/openapi.yaml
+| Area | Methods |
+|---|---|
+| Verify | `verify`, `verify_no_wait`, `verify_batch`, `get_verification`, `credits`, `enrich` |
+| Lists | `lists().create`, `upload`, `list`, `get`, `download`, `download_stream`, `wait_until_done`, `get_monitor`, `set_monitor`, `delete_monitor` |
+| Hooks | `hooks().subscribe`, `unsubscribe`, `verify_webhook_signature` |
+| Monitors | `monitors().list`, `create`, `get`, `delete`, `verify` |
+| Placement tests | `placement_tests().list`, `create`, `get`, `mark_sent` |
+| Tools | `tools().run`, `spam_trap_checker`, `email_finder`, `domain_search`, `get_run` |
+| Finder tasks | `finder_tasks().create`, `get`, `wait_until_done` |
+
+Examples: [`examples/quickstart.rs`](examples/quickstart.rs), [`examples/blocking.rs`](examples/blocking.rs).
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT © mails.fit

@@ -1,39 +1,51 @@
 [package]
-name = "emailzeno"
+name = "mailsfit"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.74"
-description = "Official Rust client for the EmailZeno bulk SMTP email verification API"
+rust-version = "1.85"
+description = "Official Rust client for the mails.fit email verification API"
 license = "MIT"
+authors = ["mails.fit"]
+repository = "https://github.com/mailsfit/mailsfit-rust"
+homepage = "https://mails.fit"
+documentation = "https://docs.rs/mailsfit"
 readme = "README.md"
-repository = "https://github.com/emailzeno/emailzeno-sdks"
-homepage = "https://emailzeno.com"
-documentation = "https://emailzeno.com/docs"
-keywords = ["email", "verification", "smtp", "validation", "emailzeno"]
-categories = ["api-bindings", "asynchronous"]
-
-[dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "1"
-tokio = { version = "1", features = ["time"] }
+keywords = ["email", "verification", "mailsfit", "api-client", "webhook"]
+categories = ["api-bindings", "email", "web-programming::http-client"]
+exclude = [".github/"]
 
 [features]
 default = []
-# Adds a synchronous `blocking` module for callers that don't run a tokio
-# executor. Internally spins up a small multi-thread runtime and blocks on
-# the async client -- the HTTP/retry/error-mapping logic is not duplicated.
+## Synchronous client in `mailsfit::blocking` (runs its own Tokio runtime).
 blocking = ["tokio/rt-multi-thread"]
 
-[dev-dependencies]
-tokio = { version = "1", features = ["full"] }
-wiremock = "0.6"
+[dependencies]
+bytes = "1"
+hmac = "0.13"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+uuid = { version = "1", features = ["v4"] }
 
-[[test]]
-name = "integration"
-path = "tests/integration.rs"
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "quickstart"
+
+[[example]]
+name = "blocking"
+required-features = ["blocking"]

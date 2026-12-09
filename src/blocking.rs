@@ -1,159 +1,220 @@
-//! Synchronous wrapper around [`crate::Client`] for callers that don't run
-//! their own `tokio` executor.
+//! Synchronous client (feature `blocking`).
 //!
-//! Enabled via the `blocking` cargo feature. Internally owns a small
-//! multi-thread `tokio` runtime and blocks on the async client for every
-//! call — the HTTP transport, retry policy, and error mapping are not
-//! duplicated; this is a thin synchronous facade over [`crate::Client`].
+//! Wraps the async [`crate::Client`] with a private Tokio runtime, the same way
+//! `reqwest::blocking` does. Do not call it from inside an async runtime.
 
-use std::time::Duration;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use serde_json::Value;
 
-use crate::autoresponders::PushJobRequest;
-use crate::client::{Client, ListJobsParams, WaitForJobOptions};
 use crate::error::{Error, Result};
-use crate::models::{
-    AutoresponderConnection, AutoresponderList, AutoresponderPush, BulkJob, JobStatus, Page,
-    PingResult, Usage, VerifyResult,
-};
+use crate::models::*;
+use crate::poll::WaitOptions;
+use crate::resources::{BatchOptions, VerifyOptions};
 
-/// Builder for [`BlockingClient`]. Mirrors [`crate::ClientBuilder`].
-pub struct BlockingClientBuilder {
-    inner: crate::client::ClientBuilder,
+/// Blocking mails.fit client. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Client {
+    inner: crate::Client,
+    rt: Arc<tokio::runtime::Runtime>,
 }
 
-impl BlockingClientBuilder {
-    pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.inner = self.inner.base_url(base_url);
-        self
-    }
+/// Generates blocking methods that run the async method of the same name.
+macro_rules! blocking_methods {
+    ($( $(#[$m:meta])* fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+        $(
+            $(#[$m])*
+            pub fn $name(&self $(, $arg: $ty)*) -> Result<$ret> {
+                self.rt().block_on(self.inner().$name($($arg),*))
+            }
+        )*
+    };
+}
 
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.inner = self.inner.timeout(timeout);
-        self
-    }
+/// Generates a blocking resource handle wrapping an async one.
+macro_rules! blocking_resource {
+    ($(#[$doc:meta])* $name:ident => $accessor:ident { $($body:tt)* }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy)]
+        pub struct $name<'a> {
+            client: &'a Client,
+        }
 
-    pub fn bulk_timeout(mut self, timeout: Duration) -> Self {
-        self.inner = self.inner.bulk_timeout(timeout);
-        self
-    }
+        impl<'a> $name<'a> {
+            fn rt(&self) -> &'a tokio::runtime::Runtime {
+                &self.client.rt
+            }
+            fn inner(&self) -> crate::$name<'a> {
+                self.client.inner.$accessor()
+            }
+            blocking_methods! { $($body)* }
+        }
+    };
+}
 
-    pub fn max_retries(mut self, max_retries: u32) -> Self {
-        self.inner = self.inner.max_retries(max_retries);
-        self
-    }
-
-    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
-        self.inner = self.inner.user_agent(user_agent);
-        self
-    }
-
-    pub fn allow_insecure(mut self, allow_insecure: bool) -> Self {
-        self.inner = self.inner.allow_insecure(allow_insecure);
-        self
-    }
-
-    pub fn build(self) -> Result<BlockingClient> {
-        let client = self.inner.build()?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+impl Client {
+    /// Wraps an async client built with [`crate::Client::builder`].
+    pub fn from_async(inner: crate::Client) -> Result<Self> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .thread_name("mailsfit-blocking")
             .enable_all()
             .build()
-            .map_err(|e| Error::InvalidRequest(format!("failed to start tokio runtime: {e}")))?;
-        Ok(BlockingClient { client, runtime })
+            .map_err(|e| Error::InvalidArgument(format!("cannot start runtime: {e}")))?;
+        Ok(Self {
+            inner,
+            rt: Arc::new(rt),
+        })
     }
-}
 
-/// Synchronous EmailZeno client. Same method surface as [`crate::Client`],
-/// without `async`/`.await`.
-pub struct BlockingClient {
-    client: Client,
-    runtime: tokio::runtime::Runtime,
-}
-
-impl BlockingClient {
+    /// A client with the given API key and default settings.
     pub fn new(api_key: impl Into<String>) -> Result<Self> {
-        Self::builder(api_key).build()
+        Self::from_async(crate::Client::new(api_key)?)
     }
 
-    pub fn builder(api_key: impl Into<String>) -> BlockingClientBuilder {
-        BlockingClientBuilder {
-            inner: Client::builder(api_key),
-        }
+    /// A client reading the key from `MAILSFIT_API_KEY`.
+    pub fn from_env() -> Result<Self> {
+        Self::from_async(crate::Client::from_env()?)
     }
 
-    pub fn verify(&self, email: &str, deep_probe: bool) -> Result<VerifyResult> {
-        self.runtime.block_on(self.client.verify(email, deep_probe))
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        &self.rt
     }
 
-    pub fn verify_bulk(&self, emails: &[String], deep_probe: bool) -> Result<BulkJob> {
-        self.runtime
-            .block_on(self.client.verify_bulk(emails, deep_probe))
+    fn inner(&self) -> &crate::Client {
+        &self.inner
     }
 
-    pub fn verify_bulk_csv(&self, csv: &str, deep_probe: bool) -> Result<BulkJob> {
-        self.runtime
-            .block_on(self.client.verify_bulk_csv(csv, deep_probe))
+    blocking_methods! {
+        /// See [`crate::Client::verify`].
+        fn verify(&self, email: &str, options: &VerifyOptions) -> Verification;
+        /// See [`crate::Client::verify_no_wait`].
+        fn verify_no_wait(&self, email: &str, options: &VerifyOptions) -> Verification;
+        /// See [`crate::Client::verify_batch`].
+        fn verify_batch(&self, emails: &[String], options: &BatchOptions) -> BatchResult;
+        /// See [`crate::Client::get_verification`].
+        fn get_verification(&self, id: i64) -> Verification;
+        /// See [`crate::Client::credits`].
+        fn credits(&self) -> Credits;
+        /// See [`crate::Client::enrich`].
+        fn enrich(&self, params: &EnrichParams) -> Enrichment;
     }
 
-    pub fn get_job(&self, job_id: &str) -> Result<JobStatus> {
-        self.runtime.block_on(self.client.get_job(job_id))
+    /// Bulk list verification.
+    pub fn lists(&self) -> Lists<'_> {
+        Lists { client: self }
     }
-
-    pub fn list_jobs(&self, params: ListJobsParams<'_>) -> Result<Page<JobStatus>> {
-        self.runtime.block_on(self.client.list_jobs(params))
+    /// REST hook subscriptions.
+    pub fn hooks(&self) -> Hooks<'_> {
+        Hooks { client: self }
     }
-
-    pub fn get_job_results(
-        &self,
-        job_id: &str,
-        page: Option<u32>,
-        per_page: Option<u32>,
-    ) -> Result<Page<VerifyResult>> {
-        self.runtime
-            .block_on(self.client.get_job_results(job_id, page, per_page))
+    /// Blacklist monitors.
+    pub fn monitors(&self) -> Monitors<'_> {
+        Monitors { client: self }
     }
-
-    pub fn export_job_results(&self, job_id: &str) -> Result<String> {
-        self.runtime
-            .block_on(self.client.export_job_results(job_id))
+    /// Inbox placement tests.
+    pub fn placement_tests(&self) -> PlacementTests<'_> {
+        PlacementTests { client: self }
     }
-
-    pub fn ping(&self) -> Result<PingResult> {
-        self.runtime.block_on(self.client.ping())
+    /// Public tools, email finder and domain search.
+    pub fn tools(&self) -> Tools<'_> {
+        Tools { client: self }
     }
-
-    pub fn get_usage(&self) -> Result<Usage> {
-        self.runtime.block_on(self.client.get_usage())
+    /// Queued person lookups.
+    pub fn finder_tasks(&self) -> FinderTasks<'_> {
+        FinderTasks { client: self }
     }
+}
 
-    pub fn get_usage_series(&self, days: u32) -> Result<Value> {
-        self.runtime.block_on(self.client.get_usage_series(days))
+blocking_resource! {
+    /// Blocking [`crate::Lists`].
+    Lists => lists {
+        /// See [`crate::Lists::create`].
+        fn create(&self, params: &CreateListParams) -> List;
+        /// See [`crate::Lists::upload`].
+        fn upload(&self, params: &UploadListParams) -> List;
+        /// See [`crate::Lists::list`].
+        fn list(&self) -> Vec<ListSummary>;
+        /// See [`crate::Lists::get`].
+        fn get(&self, id: &str) -> List;
+        /// See [`crate::Lists::download`].
+        fn download(&self, id: &str, filter: Option<&str>) -> Bytes;
+        /// See [`crate::Lists::wait_until_done`].
+        fn wait_until_done(&self, id: &str, options: &WaitOptions) -> List;
+        /// See [`crate::Lists::get_monitor`].
+        fn get_monitor(&self, id: &str) -> ListMonitor;
+        /// See [`crate::Lists::set_monitor`].
+        fn set_monitor(&self, id: &str, interval_days: u32) -> ListMonitor;
+        /// See [`crate::Lists::delete_monitor`].
+        fn delete_monitor(&self, id: &str) -> ();
     }
+}
 
-    pub fn wait_for_job(&self, job_id: &str, options: WaitForJobOptions) -> Result<JobStatus> {
-        self.runtime
-            .block_on(self.client.wait_for_job(job_id, options))
+blocking_resource! {
+    /// Blocking [`crate::Hooks`].
+    Hooks => hooks {
+        /// See [`crate::Hooks::subscribe`].
+        fn subscribe(&self, target_url: &str, event: HookEvent) -> Hook;
+        /// See [`crate::Hooks::unsubscribe`].
+        fn unsubscribe(&self, id: i64) -> ();
     }
+}
 
-    pub fn list_connections(&self) -> Result<Page<AutoresponderConnection>> {
-        self.runtime
-            .block_on(self.client.autoresponders().list_connections())
+blocking_resource! {
+    /// Blocking [`crate::Monitors`].
+    Monitors => monitors {
+        /// See [`crate::Monitors::list`].
+        fn list(&self) -> MonitorList;
+        /// See [`crate::Monitors::create`].
+        fn create(&self, target: &str) -> BlacklistMonitor;
+        /// See [`crate::Monitors::get`].
+        fn get(&self, id: i64) -> MonitorDetail;
+        /// See [`crate::Monitors::delete`].
+        fn delete(&self, id: i64) -> ();
+        /// See [`crate::Monitors::verify`].
+        fn verify(&self, id: i64) -> BlacklistMonitor;
     }
+}
 
-    pub fn list_lists(&self, connection_id: &str) -> Result<Page<AutoresponderList>> {
-        self.runtime
-            .block_on(self.client.autoresponders().list_lists(connection_id))
+blocking_resource! {
+    /// Blocking [`crate::PlacementTests`].
+    PlacementTests => placement_tests {
+        /// See [`crate::PlacementTests::list`].
+        fn list(&self) -> Vec<PlacementTest>;
+        /// See [`crate::PlacementTests::create`].
+        fn create(&self) -> PlacementTest;
+        /// See [`crate::PlacementTests::get`].
+        fn get(&self, id: i64) -> PlacementTest;
+        /// See [`crate::PlacementTests::mark_sent`].
+        fn mark_sent(&self, id: i64) -> PlacementTest;
     }
+}
 
-    pub fn push_job(&self, job_id: &str, request: PushJobRequest<'_>) -> Result<AutoresponderPush> {
-        self.runtime
-            .block_on(self.client.autoresponders().push_job(job_id, request))
+blocking_resource! {
+    /// Blocking [`crate::Tools`].
+    Tools => tools {
+        /// See [`crate::Tools::run`].
+        fn run(&self, slug: &str, q: &str, selector: Option<&str>) -> ToolResult;
+        /// See [`crate::Tools::spam_trap_checker`].
+        fn spam_trap_checker(&self, q: &str) -> SpamTrapResult;
+        /// See [`crate::Tools::email_finder`].
+        fn email_finder(&self, params: &EmailFinderParams) -> RunRef;
+        /// See [`crate::Tools::domain_search`].
+        fn domain_search(&self, domain: &str) -> RunRef;
+        /// See [`crate::Tools::get_run`].
+        fn get_run(&self, id: i64) -> Value;
     }
+}
 
-    pub fn get_push(&self, push_id: &str) -> Result<AutoresponderPush> {
-        self.runtime
-            .block_on(self.client.autoresponders().get_push(push_id))
+blocking_resource! {
+    /// Blocking [`crate::FinderTasks`].
+    FinderTasks => finder_tasks {
+        /// See [`crate::FinderTasks::create`].
+        fn create(&self, params: &FinderTaskParams) -> RunRef;
+        /// See [`crate::FinderTasks::get`].
+        fn get(&self, id: i64) -> FinderTask;
+        /// See [`crate::FinderTasks::wait_until_done`].
+        fn wait_until_done(&self, id: i64, options: &WaitOptions) -> FinderTask;
     }
 }
