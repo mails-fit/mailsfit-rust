@@ -3,16 +3,16 @@ name = "mailsfit"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Official Rust client for the mails.fit email verification API"
+description = "Official mails.fit SDK: async Rust client for the email verification API, bulk email list cleaning, email finder, SPF/DKIM/DMARC and blacklist checks"
 license = "MIT"
 authors = ["mails.fit"]
 repository = "https://github.com/mails-fit/mailsfit-rust"
 homepage = "https://mails.fit"
 documentation = "https://docs.rs/mailsfit"
 readme = "README.md"
-keywords = ["email", "verification", "mailsfit", "api-client", "webhook"]
+keywords = ["email-verification", "email-validation", "email-finder", "deliverability", "mailsfit"]
 categories = ["api-bindings", "email", "web-programming::http-client"]
-exclude = [".github/"]
+exclude = [".github/", "assets/"]
 
 [features]
 default = []
